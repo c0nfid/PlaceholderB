@@ -1,0 +1,44 @@
+database:
+  write:
+    host: "127.0.0.1"
+    port: 3306
+    name: "PlaceholderDB"
+    user: "mcuser"
+    password: "mcpass"
+    params: "useSSL=false&useUnicode=true&characterEncoding=utf8"
+    createDatabaseIfMissing: false
+
+
+  read:
+    host: "127.0.0.1"
+    port: 3306
+    name: "AuthDB"
+    user: "mcuser"
+    password: "mcpass"
+    params: "useSSL=false&useUnicode=true&characterEncoding=utf8"
+
+targetTable: "Placeholders"
+createTargetTableIfMissing: true
+
+poll:
+  enabled: true
+  periodSeconds: 60
+
+players:
+  mode: "DB"   # CONFIG | DB
+
+  # CONFIG
+  list:
+    - "Notch"
+
+  # DB
+  db:
+    table: "Users"
+    column: "playername"
+    where: "1=1"   # можно: "active=1"
+
+placeholders:
+  - "%player_name%"
+  - "%vault_eco_balance%"
+  - "%luckperms_prefix%"
+

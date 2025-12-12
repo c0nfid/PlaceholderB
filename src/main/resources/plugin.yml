@@ -1,0 +1,16 @@
+name: PlaceholderDB
+version: 1.0.0
+main: alice.placeholderdb.PlaceholderDBPlugin
+api-version: "1.21"
+depend: ["PlaceholderAPI"]
+
+commands:
+  phdb:
+    description: "Poll PlaceholderAPI placeholders and write to MariaDB"
+    usage: "/phdb poll <nick> | /phdb pollall | /phdb reload"
+    permission: placeholderdb.admin
+
+permissions:
+  placeholderdb.admin:
+    default: op
+
