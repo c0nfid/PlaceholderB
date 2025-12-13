@@ -35,10 +35,18 @@ players:
   db:
     table: "Users"
     column: "playername"
-    where: "1=1"   # можно: "active=1"
+    where: "1=1"   # "active=1"
 
 placeholders:
   - "%player_name%"
   - "%vault_eco_balance%"
   - "%luckperms_prefix%"
 
+rest:
+  enabled: true
+  bind: "127.0.0.1"
+  port: 8080
+  token: ""              # empty | random tokenт
+  format: "json"         # json | text
+  timeoutMillis: 2000
+  writeToDb: false
