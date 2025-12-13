@@ -100,31 +100,33 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     }
 
     private HikariDataSource makeDS(String prefix) {
-        String host = getConfig().getString(prefix + ".host");
-        int port = getConfig().getInt(prefix + ".port", 3306);
-        String db = getConfig().getString(prefix + ".name");
-        String user = getConfig().getString(prefix + ".user");
-        String pass = getConfig().getString(prefix + ".password");
-        String params = getConfig().getString(prefix + ".params", "useSSL=false");
+    String host = getConfig().getString(prefix + ".host");
+    int port = getConfig().getInt(prefix + ".port", 3306);
+    String db = getConfig().getString(prefix + ".name");
+    String user = getConfig().getString(prefix + ".user");
+    String pass = getConfig().getString(prefix + ".password");
+    String params = getConfig().getString(prefix + ".params", "useSSL=false");
 
-        if (db == null || db.isBlank()) throw new IllegalArgumentException(prefix + ".name пустой");
+    String jdbcUrl = "jdbc:mariadb://" + host + ":" + port + "/" + db + "?" + params;
 
-        if (!SAFE_NAME.matcher(db).matches()) throw new IllegalArgumentException("Небезопасное имя базы: " + db);
-
-        String jdbcUrl = "jdbc:mariadb://" + host + ":" + port + "/" + db + "?" + params;
-
-        HikariConfig hc = new HikariConfig();
-        hc.setJdbcUrl(jdbcUrl);
-        hc.setUsername(user);
-        hc.setPassword(pass);
-
-        hc.setMaximumPoolSize(10);
-        hc.setMinimumIdle(2);
-        hc.setConnectionTimeout(10_000);
-        hc.setPoolName("PlaceholderDB-" + prefix);
-
-        return new HikariDataSource(hc);
+    try {
+        Class.forName("org.mariadb.jdbc.Driver");
+    } catch (ClassNotFoundException e) {
+        throw new IllegalStateException("MariaDB JDBC driver not found in plugin jar", e);
     }
+
+    HikariConfig hc = new HikariConfig();
+    hc.setDriverClassName("org.mariadb.jdbc.Driver");
+    hc.setJdbcUrl(jdbcUrl);
+    hc.setUsername(user);
+    hc.setPassword(pass);
+
+    hc.setMaximumPoolSize(10);
+    hc.setMinimumIdle(2);
+    hc.setConnectionTimeout(10_000);
+
+    return new HikariDataSource(hc);
+}
 
     private void initDataSources() {
         String writeDb = getConfig().getString("database.write.name", "PlaceholderDB");

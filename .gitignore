@@ -1,0 +1,26 @@
+# Сборка
+build/
+target/
+out/
+bin/
+*.jar
+*.war
+*.ear
+*.nar
+
+# Служебные файлы
+*.class
+*.log
+*.ctxt
+*.classpath
+*.project
+*.settings/
+.metadata/
+
+# Gradle
+.gradle/
+gradle-app.setting
+!gradle-wrapper.jar
+!gradlew
+!gradlew.bat
+
