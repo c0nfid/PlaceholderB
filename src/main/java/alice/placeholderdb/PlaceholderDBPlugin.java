@@ -13,6 +13,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -52,6 +53,10 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     private String restFormat; // json | text
     private int restTimeoutMillis;
     private boolean restWriteToDb;
+    private int restMaxBatchSize;
+
+    // Reflection cache for PlaceholderAPI batch method
+    private Method placeholderApiBatchMethod;
 
     @Override
     public void onEnable() {
@@ -65,6 +70,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
 
         loadFromConfig();
         initDataSources();
+        initPlaceholderApiBatchReflection();
 
         if (createTargetTableIfMissing) createTargetTable();
 
@@ -112,6 +118,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         assertSafe("players.db.table", playersDbTable);
         assertSafe("players.db.column", playersDbColumn);
 
+        // REST config
         restEnabled = getConfig().getBoolean("rest.enabled", false);
         restBind = getConfig().getString("rest.bind", "127.0.0.1");
         restPort = getConfig().getInt("rest.port", 8080);
@@ -120,11 +127,24 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         if (!restFormat.equals("json") && !restFormat.equals("text")) restFormat = "json";
         restTimeoutMillis = Math.max(100, getConfig().getInt("rest.timeoutMillis", 2000));
         restWriteToDb = getConfig().getBoolean("rest.writeToDb", false);
+        restMaxBatchSize = Math.max(1, getConfig().getInt("rest.maxBatchSize", 200));
     }
 
     private void assertSafe(String key, String value) {
         if (value == null || !SAFE_NAME.matcher(value).matches()) {
             throw new IllegalArgumentException("Небезопасное значение в конфиге: " + key + "=" + value);
+        }
+    }
+
+    private void initPlaceholderApiBatchReflection() {
+        // Пытаемся найти batch-метод: setPlaceholders(OfflinePlayer, List<String>)
+        // Если не найдём — плагин всё равно будет работать (fallback на поштучный парсинг).
+        try {
+            placeholderApiBatchMethod = PlaceholderAPI.class.getMethod("setPlaceholders", OfflinePlayer.class, List.class);
+            getLogger().info("PlaceholderAPI batch method detected: setPlaceholders(OfflinePlayer, List)");
+        } catch (NoSuchMethodException ignored) {
+            placeholderApiBatchMethod = null;
+            getLogger().warning("PlaceholderAPI batch method not found. Will use per-placeholder parsing fallback.");
         }
     }
 
@@ -140,6 +160,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         if (!SAFE_NAME.matcher(db).matches()) throw new IllegalArgumentException("Небезопасное имя базы: " + db);
 
         String jdbcUrl = "jdbc:mariadb://" + host + ":" + port + "/" + db + "?" + params;
+
 
         try {
             Class.forName("org.mariadb.jdbc.Driver");
@@ -300,9 +321,15 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
             restExecutor = Executors.newFixedThreadPool(4);
             restServer.setExecutor(restExecutor);
 
+            // Single:
             // /parse?player=NAME&placeholder=ph
             restServer.createContext("/parse", this::handleParseQuery);
-            // /player/placeholder
+            // Batch:
+            // /batch?player=NAME&placeholders=a,b,c
+            // /batch?player=NAME&placeholder=a&placeholder=b...
+            restServer.createContext("/batch", this::handleBatchQuery);
+
+            // /player/placeholder (single)
             restServer.createContext("/", this::handleLivePath);
 
             restServer.start();
@@ -323,13 +350,15 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         }
     }
 
+    // ---- Single via query ----
     private void handleParseQuery(HttpExchange ex) throws IOException {
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             sendText(ex, 405, "Method Not Allowed");
             return;
         }
 
-        Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+        String rawQuery = ex.getRequestURI().getRawQuery();
+        Map<String, String> q = parseQuery(rawQuery);
         if (!checkToken(ex, q)) {
             sendText(ex, 401, "Unauthorized");
             return;
@@ -352,6 +381,51 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         respondWithLiveParsedValue(ex, player, ph);
     }
 
+    // ---- Batch via query ----
+    private void handleBatchQuery(HttpExchange ex) throws IOException {
+        if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendText(ex, 405, "Method Not Allowed");
+            return;
+        }
+
+        String rawQuery = ex.getRequestURI().getRawQuery();
+        Map<String, String> q = parseQuery(rawQuery);
+
+        if (!checkToken(ex, q)) {
+            sendText(ex, 401, "Unauthorized");
+            return;
+        }
+
+        String player = q.getOrDefault("player", "").trim();
+        if (player.isBlank()) {
+            sendText(ex, 400, "Missing player");
+            return;
+        }
+
+        List<String> phList = extractPlaceholderList(rawQuery);
+        if (phList.isEmpty()) {
+            sendText(ex, 400, "Missing placeholders (use placeholders=a,b,c OR placeholder=a&placeholder=b)");
+            return;
+        }
+
+        if (phList.size() > restMaxBatchSize) {
+            sendText(ex, 413, "Too many placeholders (maxBatchSize=" + restMaxBatchSize + ")");
+            return;
+        }
+
+        List<String> normalized = new ArrayList<>(phList.size());
+        for (String ph : phList) {
+            String n = normalizePlaceholder(ph);
+            if (n.length() > 512) {
+                sendText(ex, 400, "Placeholder too long");
+                return;
+            }
+            normalized.add(n);
+        }
+
+        respondWithLiveParsedBatch(ex, player, normalized);
+    }
+
     private void handleLivePath(HttpExchange ex) throws IOException {
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             sendText(ex, 405, "Method Not Allowed");
@@ -365,14 +439,14 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         }
 
         String rawPath = ex.getRequestURI().getRawPath();
-        if (rawPath == null || rawPath.equals("/") || rawPath.equalsIgnoreCase("/parse")) {
+        if (rawPath == null || rawPath.equals("/") || rawPath.equalsIgnoreCase("/parse") || rawPath.equalsIgnoreCase("/batch")) {
             sendText(ex, 200, "OK");
             return;
         }
 
         String[] parts = rawPath.split("/");
         if (parts.length < 3) {
-            sendText(ex, 400, "Use /player/placeholder or /parse?player=...&placeholder=...");
+            sendText(ex, 400, "Use /player/placeholder or /parse?player=...&placeholder=... or /batch?player=...&placeholders=a,b");
             return;
         }
 
@@ -396,7 +470,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     private void respondWithLiveParsedValue(HttpExchange ex, String playerName, String placeholder) throws IOException {
         String value;
         try {
-            value = parsePlaceholderOnMainThread(playerName, placeholder);
+            value = parseSingleOnMainThread(playerName, placeholder);
         } catch (TimeoutException te) {
             if (restFormat.equals("json")) sendJson(ex, 504, "{\"ok\":false,\"error\":\"timeout\"}");
             else sendText(ex, 504, "");
@@ -424,7 +498,54 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         }
     }
 
-    private String parsePlaceholderOnMainThread(String playerName, String placeholder)
+    private void respondWithLiveParsedBatch(HttpExchange ex, String playerName, List<String> placeholders) throws IOException {
+        List<String> values;
+        try {
+            values = parseBatchOnMainThread(playerName, placeholders);
+        } catch (TimeoutException te) {
+            if (restFormat.equals("json")) sendJson(ex, 504, "{\"ok\":false,\"error\":\"timeout\"}");
+            else sendText(ex, 504, "");
+            return;
+        } catch (Exception e) {
+            String msg = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
+            if (restFormat.equals("json")) sendJson(ex, 500, "{\"ok\":false,\"error\":" + json(msg) + "}");
+            else sendText(ex, 500, msg);
+            return;
+        }
+
+        Map<String, String> out = new LinkedHashMap<>();
+        for (int i = 0; i < placeholders.size(); i++) {
+            String ph = placeholders.get(i);
+            String v = (i < values.size()) ? values.get(i) : null;
+            out.put(ph, v);
+        }
+
+        if (restWriteToDb) {
+            Bukkit.getScheduler().runTaskAsynchronously(this, () -> upsertValues(playerName, out));
+        }
+
+        if (restFormat.equals("json")) {
+            // {"ok":true,"player":"X","data":{"%a%":"1","%b%":"2"}}
+            StringBuilder sb = new StringBuilder(256);
+            sb.append("{\"ok\":true,\"player\":").append(json(playerName)).append(",\"data\":{");
+            boolean first = true;
+            for (var e : out.entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(json(e.getKey())).append(':').append(json(e.getValue()));
+            }
+            sb.append("}}");
+            sendJson(ex, 200, sb.toString());
+        } else {
+            StringBuilder sb = new StringBuilder(256);
+            for (var e : out.entrySet()) {
+                sb.append(e.getKey()).append('=').append(e.getValue() == null ? "" : e.getValue()).append('\n');
+            }
+            sendText(ex, 200, sb.toString());
+        }
+    }
+
+    private String parseSingleOnMainThread(String playerName, String placeholder)
             throws ExecutionException, InterruptedException, TimeoutException {
 
         Future<String> f = Bukkit.getScheduler().callSyncMethod(this, () -> {
@@ -439,6 +560,33 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         return f.get(restTimeoutMillis, TimeUnit.MILLISECONDS);
     }
 
+    private List<String> parseBatchOnMainThread(String playerName, List<String> placeholders)
+            throws ExecutionException, InterruptedException, TimeoutException {
+
+        Future<List<String>> f = Bukkit.getScheduler().callSyncMethod(this, () -> {
+            OfflinePlayer target;
+            Player online = Bukkit.getPlayerExact(playerName);
+            if (online != null) target = online;
+            else target = Bukkit.getOfflinePlayer(playerName);
+
+            if (placeholderApiBatchMethod != null) {
+                try {
+                    @SuppressWarnings("unchecked")
+                    List<String> res = (List<String>) placeholderApiBatchMethod.invoke(null, target, placeholders);
+                    if (res != null) return res;
+                } catch (Exception ignored) {
+                }
+            }
+
+            List<String> out = new ArrayList<>(placeholders.size());
+            for (String ph : placeholders) {
+                out.add(PlaceholderAPI.setPlaceholders(target, ph));
+            }
+            return out;
+        });
+
+        return f.get(restTimeoutMillis, TimeUnit.MILLISECONDS);
+    }
     // ---------------- REST helpers ----------------
 
     private boolean checkToken(HttpExchange ex, Map<String, String> query) {
@@ -464,6 +612,31 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         return m;
     }
 
+    private static List<String> extractPlaceholderList(String rawQuery) {
+        List<String> out = new ArrayList<>();
+        if (rawQuery == null || rawQuery.isBlank()) return out;
+
+        for (String pair : rawQuery.split("&")) {
+            int idx = pair.indexOf('=');
+            if (idx <= 0) continue;
+
+            String k = urlDecode(pair.substring(0, idx));
+            String v = urlDecode(pair.substring(idx + 1));
+
+            if (k.equals("placeholders")) {
+                for (String part : v.split(",")) {
+                    String s = part.trim();
+                    if (!s.isBlank()) out.add(s);
+                }
+            } else if (k.equals("placeholder")) {
+                String s = v.trim();
+                if (!s.isBlank()) out.add(s);
+            }
+        }
+
+        return out;
+    }
+
     private static String urlDecode(String s) {
         try {
             return URLDecoder.decode(s, StandardCharsets.UTF_8);
@@ -472,7 +645,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         }
     }
 
-    // "vault_eco_balance"/"%vault_eco_balance%"
+    // "vault_eco_balance" or "%vault_eco_balance%"
     private static String normalizePlaceholder(String ph) {
         ph = ph.trim();
         if (ph.isEmpty()) return ph;
@@ -521,6 +694,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         switch (args[0].toLowerCase(Locale.ROOT)) {
             case "reload" -> {
                 loadFromConfig();
+                initPlaceholderApiBatchReflection();
                 startPollingTask();
 
                 stopRestServer();
@@ -536,7 +710,6 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
                 sender.sendMessage("PlaceholderDB: опрос запущен для " + nick);
                 return true;
             }
-
             case "pollall" -> {
                 Bukkit.getScheduler().runTask(this, this::pollAllConfigured);
                 sender.sendMessage("PlaceholderDB: опрос запущен для всех.");

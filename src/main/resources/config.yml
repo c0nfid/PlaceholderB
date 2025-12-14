@@ -50,3 +50,5 @@ rest:
   format: "json"         # json | text
   timeoutMillis: 2000
   writeToDb: false
+
+  maxBatchSize: 200
