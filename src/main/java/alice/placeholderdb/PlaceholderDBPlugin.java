@@ -43,6 +43,9 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     private String playersDbColumn;
     private String playersDbWhere;
 
+    // Cleanup
+    private boolean cleanupEnabled;
+
     // REST
     private HttpServer restServer;
     private ExecutorService restExecutor;
@@ -56,7 +59,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     private int restMaxBatchSize;
 
     // Reflection cache for PlaceholderAPI batch method
-    private Method placeholderApiBatchMethod;
+    private Method placeholderApiBatchMethod; // setPlaceholders(OfflinePlayer, List<String>)
 
     @Override
     public void onEnable() {
@@ -73,6 +76,9 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         initPlaceholderApiBatchReflection();
 
         if (createTargetTableIfMissing) createTargetTable();
+
+        // Очистка лишних строк при старте (если включено)
+        if (cleanupEnabled) cleanupUnknownPlaceholdersAtStartup();
 
         PluginCommand cmd = getCommand("phdb");
         if (cmd != null) {
@@ -97,7 +103,15 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     private void loadFromConfig() {
         reloadConfig();
 
-        placeholders = getConfig().getStringList("placeholders");
+        // placeholders from config -> normalize -> distinct
+        List<String> raw = getConfig().getStringList("placeholders");
+        LinkedHashSet<String> norm = new LinkedHashSet<>();
+        for (String s : raw) {
+            if (s == null) continue;
+            String n = normalizePlaceholder(s);
+            if (!n.isBlank()) norm.add(n);
+        }
+        placeholders = List.copyOf(norm);
 
         targetTable = getConfig().getString("targetTable", "PlaceholdersB");
         assertSafe("targetTable", targetTable);
@@ -118,6 +132,9 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         assertSafe("players.db.table", playersDbTable);
         assertSafe("players.db.column", playersDbColumn);
 
+        // cleanup flag
+        cleanupEnabled = getConfig().getBoolean("cleanup.enabled", false);
+
         // REST config
         restEnabled = getConfig().getBoolean("rest.enabled", false);
         restBind = getConfig().getString("rest.bind", "127.0.0.1");
@@ -137,8 +154,6 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     }
 
     private void initPlaceholderApiBatchReflection() {
-        // Пытаемся найти batch-метод: setPlaceholders(OfflinePlayer, List<String>)
-        // Если не найдём — плагин всё равно будет работать (fallback на поштучный парсинг).
         try {
             placeholderApiBatchMethod = PlaceholderAPI.class.getMethod("setPlaceholders", OfflinePlayer.class, List.class);
             getLogger().info("PlaceholderAPI batch method detected: setPlaceholders(OfflinePlayer, List)");
@@ -161,12 +176,11 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
 
         String jdbcUrl = "jdbc:mariadb://" + host + ":" + port + "/" + db + "?" + params;
 
-
-        try {
-            Class.forName("org.mariadb.jdbc.Driver");
-        } catch (ClassNotFoundException e) {
-            throw new IllegalStateException("MariaDB JDBC driver not found in plugin jar", e);
-        }
+        //try {
+        //    Class.forName("org.mariadb.jdbc.Driver");
+        //} catch (ClassNotFoundException e) {
+        //    throw new IllegalStateException("MariaDB JDBC driver not found in plugin jar", e);
+        //}
 
         HikariConfig hc = new HikariConfig();
         hc.setDriverClassName("org.mariadb.jdbc.Driver");
@@ -220,6 +234,35 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
             st.execute(sql);
         } catch (SQLException e) {
             getLogger().severe("Не удалось создать таблицу " + targetTable + " в WRITE-БД: " + e.getMessage());
+        }
+    }
+
+    private void cleanupUnknownPlaceholdersAtStartup() {
+        if (placeholders.isEmpty()) {
+            try (Connection c = dsWrite.getConnection();
+                 Statement st = c.createStatement()) {
+                int deleted = st.executeUpdate("DELETE FROM " + targetTable);
+                getLogger().info("Cleanup enabled: deleted " + deleted + " rows (placeholders list is empty).");
+            } catch (SQLException e) {
+                getLogger().warning("Cleanup failed: " + e.getMessage());
+            }
+            return;
+        }
+
+        String marks = String.join(",", Collections.nCopies(placeholders.size(), "?"));
+        String sql = "DELETE FROM " + targetTable + " WHERE placeholder NOT IN (" + marks + ")";
+
+        try (Connection c = dsWrite.getConnection();
+             PreparedStatement ps = c.prepareStatement(sql)) {
+
+            int i = 1;
+            for (String ph : placeholders) {
+                ps.setString(i++, ph);
+            }
+            int deleted = ps.executeUpdate();
+            getLogger().info("Cleanup enabled: deleted " + deleted + " rows not present in config placeholders.");
+        } catch (SQLException e) {
+            getLogger().warning("Cleanup failed: " + e.getMessage());
         }
     }
 
@@ -324,6 +367,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
             // Single:
             // /parse?player=NAME&placeholder=ph
             restServer.createContext("/parse", this::handleParseQuery);
+
             // Batch:
             // /batch?player=NAME&placeholders=a,b,c
             // /batch?player=NAME&placeholder=a&placeholder=b...
@@ -426,6 +470,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         respondWithLiveParsedBatch(ex, player, normalized);
     }
 
+    // ---- Single via path /player/placeholder ----
     private void handleLivePath(HttpExchange ex) throws IOException {
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             sendText(ex, 405, "Method Not Allowed");
@@ -513,6 +558,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
             return;
         }
 
+        // Map placeholder -> value
         Map<String, String> out = new LinkedHashMap<>();
         for (int i = 0; i < placeholders.size(); i++) {
             String ph = placeholders.get(i);
@@ -587,6 +633,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
 
         return f.get(restTimeoutMillis, TimeUnit.MILLISECONDS);
     }
+
     // ---------------- REST helpers ----------------
 
     private boolean checkToken(HttpExchange ex, Map<String, String> query) {
@@ -612,6 +659,11 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         return m;
     }
 
+    /**
+     * Извлекает список плейсхолдеров из query:
+     * - placeholders=a,b,c
+     * - placeholder=a&placeholder=b&placeholder=c
+     */
     private static List<String> extractPlaceholderList(String rawQuery) {
         List<String> out = new ArrayList<>();
         if (rawQuery == null || rawQuery.isBlank()) return out;
@@ -645,9 +697,9 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         }
     }
 
-    // "vault_eco_balance" or "%vault_eco_balance%"
+    //"vault_eco_balance" / "%vault_eco_balance%"
     private static String normalizePlaceholder(String ph) {
-        ph = ph.trim();
+        ph = (ph == null) ? "" : ph.trim();
         if (ph.isEmpty()) return ph;
         boolean starts = ph.startsWith("%");
         boolean ends = ph.endsWith("%");

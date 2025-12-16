@@ -52,3 +52,7 @@ rest:
   writeToDb: false
 
   maxBatchSize: 200
+
+cleanup:
+  enabled: false
+
