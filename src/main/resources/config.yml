@@ -52,6 +52,8 @@ rest:
   writeToDb: false
 
   maxBatchSize: 200
+  maxPlayersPerRequest: 50
+  maxTotalOps: 2000
 
 cleanup:
   enabled: false

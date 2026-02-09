@@ -57,6 +57,8 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
     private int restTimeoutMillis;
     private boolean restWriteToDb;
     private int restMaxBatchSize;
+    private int restMaxPlayersPerRequest;
+    private int restMaxTotalOps;
 
     // Reflection cache for PlaceholderAPI batch method
     private Method placeholderApiBatchMethod; // setPlaceholders(OfflinePlayer, List<String>)
@@ -145,6 +147,8 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         restTimeoutMillis = Math.max(100, getConfig().getInt("rest.timeoutMillis", 2000));
         restWriteToDb = getConfig().getBoolean("rest.writeToDb", false);
         restMaxBatchSize = Math.max(1, getConfig().getInt("rest.maxBatchSize", 200));
+        restMaxPlayersPerRequest = Math.max(1, getConfig().getInt("rest.maxPlayersPerRequest", 50));
+        restMaxTotalOps = Math.max(1, getConfig().getInt("rest.maxTotalOps", 2000));
     }
 
     private void assertSafe(String key, String value) {
@@ -376,6 +380,8 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
             // /player/placeholder (single)
             restServer.createContext("/", this::handleLivePath);
 
+            restServer.createContext("/bulk", this::handleBulkQuery);
+
             restServer.start();
             getLogger().info("REST запущен на http://" + restBind + ":" + restPort);
         } catch (Exception e) {
@@ -470,6 +476,207 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         respondWithLiveParsedBatch(ex, player, normalized);
     }
 
+    private void handleBulkQuery(HttpExchange ex) throws IOException {
+        if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendText(ex, 405, "Method Not Allowed");
+            return;
+        }
+
+        String rawQuery = ex.getRequestURI().getRawQuery();
+        Map<String, String> q = parseQuery(rawQuery);
+
+        if (!checkToken(ex, q)) {
+            sendText(ex, 401, "Unauthorized");
+            return;
+        }
+
+        List<String> players = extractPlayersList(rawQuery);
+        if (players.isEmpty()) {
+            sendText(ex, 400, "Missing players (use players=a,b OR player=a&player=b)");
+            return;
+        }
+        if (players.size() > restMaxPlayersPerRequest) {
+            sendText(ex, 413, "Too many players (maxPlayersPerRequest=" + restMaxPlayersPerRequest + ")");
+            return;
+        }
+
+        List<String> phList = extractPlaceholderList(rawQuery);
+        if (phList.isEmpty()) {
+            sendText(ex, 400, "Missing placeholders (use placeholders=a,b OR placeholder=a&placeholder=b)");
+            return;
+        }
+        if (phList.size() > restMaxBatchSize) {
+            sendText(ex, 413, "Too many placeholders (maxBatchSize=" + restMaxBatchSize + ")");
+            return;
+        }
+
+        int ops = players.size() * phList.size();
+        if (ops > restMaxTotalOps) {
+            sendText(ex, 413, "Too many operations (players*placeholders=" + ops + ", maxTotalOps=" + restMaxTotalOps + ")");
+            return;
+        }
+
+        // normalize placeholders
+        List<String> normalizedPh = new ArrayList<>(phList.size());
+        for (String ph : phList) {
+            String n = normalizePlaceholder(ph);
+            if (n.length() > 512) {
+                sendText(ex, 400, "Placeholder too long");
+                return;
+            }
+            normalizedPh.add(n);
+        }
+
+        Map<String, List<String>> valuesByPlayer;
+        try {
+            valuesByPlayer = parseBulkOnMainThread(players, normalizedPh);
+        } catch (TimeoutException te) {
+            if (restFormat.equals("json")) sendJson(ex, 504, "{\"ok\":false,\"error\":\"timeout\"}");
+            else sendText(ex, 504, "");
+            return;
+        } catch (Exception e) {
+            String msg = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
+            if (restFormat.equals("json")) sendJson(ex, 500, "{\"ok\":false,\"error\":" + json(msg) + "}");
+            else sendText(ex, 500, msg);
+            return;
+        }
+
+        // optionally write to DB (async)
+        if (restWriteToDb) {
+            Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                for (String player : players) {
+                    List<String> vals = valuesByPlayer.getOrDefault(player, List.of());
+                    Map<String, String> row = new LinkedHashMap<>();
+                    for (int i = 0; i < normalizedPh.size(); i++) {
+                        String ph = normalizedPh.get(i);
+                        String v = (i < vals.size()) ? vals.get(i) : null;
+                        row.put(ph, v);
+                    }
+                    upsertValues(player, row);
+                }
+            });
+        }
+
+        // response
+        if (restFormat.equals("json")) {
+            // {"ok":true,"players":["a","b"],"placeholders":["%x%","%y%"],"data":{"a":{"%x%":".."},"b":{...}}}
+            StringBuilder sb = new StringBuilder(512);
+            sb.append("{\"ok\":true,\"players\":[");
+            for (int i = 0; i < players.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(json(players.get(i)));
+            }
+            sb.append("],\"placeholders\":[");
+            for (int i = 0; i < normalizedPh.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(json(normalizedPh.get(i)));
+            }
+            sb.append("],\"data\":{");
+
+            boolean firstPlayer = true;
+            for (String player : players) {
+                if (!firstPlayer) sb.append(',');
+                firstPlayer = false;
+
+                sb.append(json(player)).append(":{");
+                List<String> vals = valuesByPlayer.getOrDefault(player, List.of());
+
+                boolean firstPh = true;
+                for (int i = 0; i < normalizedPh.size(); i++) {
+                    if (!firstPh) sb.append(',');
+                    firstPh = false;
+
+                    String ph = normalizedPh.get(i);
+                    String v = (i < vals.size()) ? vals.get(i) : null;
+                    sb.append(json(ph)).append(':').append(json(v));
+                }
+                sb.append('}');
+            }
+
+            sb.append("}}");
+            sendJson(ex, 200, sb.toString());
+        } else {
+            StringBuilder sb = new StringBuilder(512);
+            for (String player : players) {
+                sb.append("player=").append(player).append('\n');
+                List<String> vals = valuesByPlayer.getOrDefault(player, List.of());
+                for (int i = 0; i < normalizedPh.size(); i++) {
+                    String ph = normalizedPh.get(i);
+                    String v = (i < vals.size()) ? vals.get(i) : "";
+                    sb.append(ph).append('=').append(v == null ? "" : v).append('\n');
+                }
+                sb.append('\n');
+            }
+            sendText(ex, 200, sb.toString());
+        }
+    }
+
+    private Map<String, List<String>> parseBulkOnMainThread(List<String> players, List<String> placeholders)
+            throws ExecutionException, InterruptedException, TimeoutException {
+
+        Future<Map<String, List<String>>> f = Bukkit.getScheduler().callSyncMethod(this, () -> {
+            Map<String, List<String>> out = new LinkedHashMap<>();
+
+            for (String playerName : players) {
+                OfflinePlayer target;
+                Player online = Bukkit.getPlayerExact(playerName);
+                if (online != null) target = online;
+                else target = Bukkit.getOfflinePlayer(playerName);
+
+                // batch method (if exists)
+                if (placeholderApiBatchMethod != null) {
+                    try {
+                        @SuppressWarnings("unchecked")
+                        List<String> res = (List<String>) placeholderApiBatchMethod.invoke(null, target, placeholders);
+                        if (res != null) {
+                            out.put(playerName, res);
+                            continue;
+                        }
+                    } catch (Exception ignored) { }
+                }
+
+                // fallback
+                List<String> vals = new ArrayList<>(placeholders.size());
+                for (String ph : placeholders) {
+                    vals.add(PlaceholderAPI.setPlaceholders(target, ph));
+                }
+                out.put(playerName, vals);
+            }
+
+            return out;
+        });
+
+        return f.get(restTimeoutMillis, TimeUnit.MILLISECONDS);
+    }
+
+    // players=a,b,c OR player=a&player=b
+    private static List<String> extractPlayersList(String rawQuery) {
+        List<String> out = new ArrayList<>();
+        if (rawQuery == null || rawQuery.isBlank()) return out;
+
+        for (String pair : rawQuery.split("&")) {
+            int idx = pair.indexOf('=');
+            if (idx <= 0) continue;
+
+            String k = urlDecode(pair.substring(0, idx));
+            String v = urlDecode(pair.substring(idx + 1));
+
+            if (k.equals("players")) {
+                for (String part : v.split(",")) {
+                    String s = part.trim();
+                    if (!s.isBlank()) out.add(s);
+                }
+            } else if (k.equals("player")) {
+                String s = v.trim();
+                if (!s.isBlank()) out.add(s);
+            }
+        }
+
+        // distinct, keep order
+        LinkedHashSet<String> set = new LinkedHashSet<>(out);
+        return new ArrayList<>(set);
+    }
+
     // ---- Single via path /player/placeholder ----
     private void handleLivePath(HttpExchange ex) throws IOException {
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
@@ -484,7 +691,7 @@ public final class PlaceholderDBPlugin extends JavaPlugin implements TabExecutor
         }
 
         String rawPath = ex.getRequestURI().getRawPath();
-        if (rawPath == null || rawPath.equals("/") || rawPath.equalsIgnoreCase("/parse") || rawPath.equalsIgnoreCase("/batch")) {
+        if (rawPath == null || rawPath.equals("/") || rawPath.equalsIgnoreCase("/parse") || rawPath.equalsIgnoreCase("/batch") || rawPath.equalsIgnoreCase("/bulk")) {
             sendText(ex, 200, "OK");
             return;
         }
